@@ -26,7 +26,8 @@ baseline. You do not optimize anything.
        --out EVAL_DIR/runs/aa --lens LENS --gen GEN --reps REPS --rounds ROUNDS
    ```
    Return `EVAL_DIR/runs/aa/ab.json` as `aa_json`, and as `baseline` its release medians
-   (`gate.per_len.<L>.ttft_base` and `decode_base`, in us).
+   (`gate.per_len.<L>.ttft_base` and `decode_base`, in us). The lanes' gates take their
+   noise band from it: return its `band` as `aa_band`.
 6. **A/A parity** (LONG; DIR `EVAL_DIR/runs`, NAME `aa_parity`):
    ```
    python3 TOOLS_DIR/parity.py --model MODEL_PATH --base BASE_PKG --cand EVAL_DIR/pkg/aa \
@@ -41,6 +42,6 @@ it names.
 ## Return
 ```json
 {"ok": true, "error": "", "eval_dir": "...", "device_gfx": "gfx1151",
- "aa_json": ".../runs/aa/ab.json", "aa_parity_exact": true,
+ "aa_json": ".../runs/aa/ab.json", "aa_band": {"ttft": 0.0, "decode": 0.0}, "aa_parity_exact": true,
  "baseline": {"1024": {"ttft_us": 0, "decode_us": 0}, "2048": {"ttft_us": 0, "decode_us": 0}}}
 ```

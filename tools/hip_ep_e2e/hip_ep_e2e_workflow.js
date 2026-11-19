@@ -1,11 +1,13 @@
 export const meta = {
   name: 'hip-ep-e2e-workflow',
-  description: 'End-to-end loop for an OGA model served by hip-ep (the ONNX Runtime EP for AMD GPUs). Rebuilds the release kernel library, measures TTFT and decode with model_benchmark (with an A/A of the rebuild), profiles the prefill and decode forwards, and reports. The tools it drives live next to this script (tools/hip_ep_e2e).',
-  whenToUse: 'Run GEAK end to end on an OGA-exported model on hip-ep. Pass args.model_path (OGA model dir), args.hipep_pkg (release package dir), args.tools_dir (this script\'s dir), args.exp_root, and the machine paths args.therock, args.sysroot, args.py314, args.hipep_src and args.hipep_build (tools/hip_ep_e2e/README.md).',
+  description: 'End-to-end optimizer for an OGA model served by hip-ep (the ONNX Runtime EP for AMD GPUs). Measures TTFT and decode with model_benchmark and profiles the prefill and decode forwards. For the ops whose kernels carry the prefill or decode (matmul_nbits, gqa), it refreshes hip-ep\'s own autotune tables for the model (the tuning lane). The candidate is a rebuilt libcustom_kernels library in a copy of the release package, accepted only through an interleaved TTFT/decode A/B and a teacher-forced logits parity gate. The tools it drives live next to this script (tools/hip_ep_e2e).',
+  whenToUse: 'Optimize an OGA-exported model on hip-ep. Pass args.model_path (OGA model dir), args.hipep_pkg (release package dir), args.tools_dir (this script\'s dir), args.exp_root, and the machine paths args.therock, args.sysroot, args.py314, args.hipep_src and args.hipep_build (tools/hip_ep_e2e/README.md).',
   phases: [
     { title: 'Setup', detail: 'Director rebuilds the release library and measures it against the release (A/A, baseline)' },
     { title: 'Profile', detail: 'Profiler traces one run -> per-phase kernel shares with sources' },
-    { title: 'Validate', detail: 'Validator writes the report' },
+    { title: 'Strategize', detail: 'The tuning lane runs for the tunable ops that carry enough of the prefill or decode' },
+    { title: 'Tuning', detail: 'Tuner refreshes those ops\' autotune tables for the model -> rebuild -> gate' },
+    { title: 'Validate', detail: 'Validator re-measures the final package against the release and writes the report' },
   ],
 };
 
@@ -35,6 +37,17 @@ const LENS = String(A.lens || '1024,2048');
 const GEN = parseInt(A.gen != null ? A.gen : 128, 10);
 const REPS = parseInt(A.reps != null ? A.reps : 3, 10);
 const ROUNDS = parseInt(A.rounds != null ? A.rounds : 2, 10);
+// The ops with a hip-ep autotune table the tuning lane can refresh, the kernels each table picks
+// configs for, and the phases those kernels run in (matmul_nbits' table covers the prefill GEMM).
+// An op is tuned when its kernels hold at least MIN_SHARE of a phase.
+const TUNABLE = [
+  { op: 'matmul_nbits', kernels: /^MatMulNBitsWMMA/, phases: ['prefill'] },
+  { op: 'gqa', kernels: /^gqa_flash/, phases: ['prefill', 'decode'] },
+];
+const MIN_SHARE = 0.2;
+// An A/A band above this (5x the 1% floor; quiet A/As measured at most 0.9%) means the machine is
+// too noisy for any lane's gate to pass, so the lanes do not run.
+const MAX_BAND = 0.05;
 const AGENT_RETRIES = 2;
 const MIN = 60000;
 
@@ -103,9 +116,13 @@ async function agentT(prompt, opts, timeoutMs) {
 
 const S = (props, req) => ({ type: 'object', properties: props, required: req,
   additionalProperties: true });
+const num = { type: 'number' };
 const str = { type: 'string' };
 const bool = { type: 'boolean' };
 const PERLEN = { type: 'object', additionalProperties: true };
+const GATE_SCHEMA = S({
+  accepted: bool, reason: str, pkg: str, overlay: str, per_len: PERLEN, parity_top1: num, parity_rel_l2: num,
+}, ['accepted', 'reason', 'pkg', 'overlay']);
 
 // ===========================================================================
 phase('Setup');
@@ -114,11 +131,12 @@ const setup = await agentT(roleAgent('director', 'setup',
     MODEL_PATH, BASE_PKG, TOOLS_DIR, EXP_ROOT, LENS, GEN, REPS, ROUNDS, TOOL_ENV,
   }), { label: 'director:setup', phase: 'Setup', schema: S({
   ok: bool, error: str, eval_dir: str, device_gfx: str, aa_json: str, aa_parity_exact: bool,
+  aa_band: { type: 'object', properties: { ttft: num, decode: num }, required: ['ttft', 'decode'] },
   baseline: PERLEN,
-}, ['ok', 'eval_dir', 'device_gfx', 'aa_json']) }, 150 * MIN);
+}, ['ok', 'eval_dir', 'device_gfx', 'aa_json', 'aa_band']) }, 150 * MIN);
 const setupError = !setup ? 'the director returned no result'
   : !setup.ok ? setup.error || 'the director reported a failure'
-    : !setup.eval_dir || !setup.aa_json ? 'no eval dir or no A/A result' : '';
+    : !setup.eval_dir || !setup.aa_json || !setup.aa_band ? 'no eval dir or no A/A result' : '';
 if (setupError) throw new Error(`Setup failed: ${setupError}`);
 const EVAL_DIR = setup.eval_dir;
 const AA_JSON = setup.aa_json;
@@ -137,19 +155,69 @@ const prof = await agentT(roleAgent('profiler', 'profile',
 if (!prof || !prof.heads_json) throw new Error('Profile failed: no heads.json');
 
 // ===========================================================================
-phase('Validate');
-const val = await agentT(roleAgent('validator', 'validate', 'Write the report.', {
-  EVAL_DIR, MODEL_PATH, BASE_PKG, AA_JSON, HEADS_JSON: prof.heads_json,
-  DEVICE_GFX: setup.device_gfx, AA_PARITY_EXACT: setup.aa_parity_exact,
-}), { label: 'validator:validate', phase: 'Validate', schema: S({ report_md: str }, ['report_md']) },
-60 * MIN);
+phase('Strategize');
+const pct = (x) => `${(100 * x).toFixed(1)}%`;
+const shares = {};
+for (const t of TUNABLE) {
+  shares[t.op] = Math.max(...t.phases.map((ph) => (prof[ph] || [])
+    .filter((r) => t.kernels.test(String(r.base || ''))).reduce((s, r) => s + (Number(r.share) || 0), 0)));
+}
+const band = setup.aa_band;
+const noisy = Math.max(Number(band.ttft) || 0, Number(band.decode) || 0) > MAX_BAND
+  ? `not run: the A/A's noise band is ${pct(band.ttft)} TTFT / ${pct(band.decode)} decode, above ` +
+    `${pct(MAX_BAND)}: the machine is too noisy to measure a lane; rerun when it is quiet` : '';
+if (noisy) log(noisy);
+const tuneOps = noisy ? [] : TUNABLE.map((t) => t.op).filter((op) => shares[op] >= MIN_SHARE);
+log(`largest phase share per tunable op: ${TUNABLE.map((t) => `${t.op} ${pct(shares[t.op])}`).join(', ')}` +
+  ` (the tuning lane needs ${pct(MIN_SHARE)})`);
 
+// The candidate: the release, unless the tuning lane's package is accepted.
+let cur = { pkg: BASE_PKG, overlay: '', label: 'release' };
+const history = [];
+if (tuneOps.length) {
+  phase('Tuning');
+  const laneDir = `${EVAL_DIR}/lanes/0_tuning`;
+  const r = await agentT(roleAgent('tuner', 'tuning',
+    `Refresh the ${tuneOps.join(' and ')} autotune tables for this model, rebuild, and gate the candidate.`, {
+      EVAL_DIR, LANE_DIR: laneDir, MODEL_PATH, BASE_PKG, AA_JSON, TOOLS_DIR, LENS, GEN, REPS,
+      ROUNDS, TOOL_ENV, ARCH: setup.device_gfx, OPS: tuneOps.join(','),
+    }), { label: 'tuner:tuning', phase: 'Tuning', schema: GATE_SCHEMA }, 360 * MIN);
+  history.push({ lane: 'tuning', ops: tuneOps, shares,
+    result: r || { accepted: false, reason: 'the tuner returned no result' } });
+  if (r && r.accepted) cur = { pkg: r.pkg, overlay: r.overlay, label: 'tuning' };
+  log(`tuning: ${r ? (r.accepted ? 'ACCEPTED' : `rejected (${r.reason})`) : 'no result'}`);
+} else {
+  history.push({ lane: 'tuning', ops: [], shares, result: { accepted: false,
+    reason: noisy || `not run: no tunable op holds ${pct(MIN_SHARE)} of a phase` } });
+}
+
+// ===========================================================================
+phase('Validate');
+const val = await agentT(roleAgent('validator', 'validate',
+  'Independently re-measure the final package against the release and write the report.', {
+    EVAL_DIR, MODEL_PATH, BASE_PKG, FINAL_PKG: cur.pkg, HISTORY: history, AA_JSON,
+    HEADS_JSON: prof.heads_json, DEVICE_GFX: setup.device_gfx, AA_PARITY_EXACT: setup.aa_parity_exact,
+    TOOLS_DIR, LENS, GEN, REPS, ROUNDS, TOOL_ENV,
+  }), { label: 'validator:validate', phase: 'Validate', schema: S({
+  validation_status: { type: 'string', enum: ['validated', 'not_reproduced', 'parity_failed', 'no_change'] },
+  report_md: str, per_len: PERLEN,
+}, ['validation_status', 'report_md']) }, 120 * MIN);
+
+// A candidate the validator could not reproduce against the release is reported, not returned as
+// the final package.
+const status = val ? val.validation_status : 'unknown';
+const kept = status === 'validated';
 const ret = {
   eval_dir: EVAL_DIR, model_path: MODEL_PATH, base_pkg: BASE_PKG, device_gfx: setup.device_gfx,
+  final_pkg: kept ? cur.pkg : BASE_PKG, final_overlay: kept ? cur.overlay : '',
+  final_label: kept ? cur.label : 'release',
+  candidate: cur.pkg === BASE_PKG ? null : { pkg: cur.pkg, overlay: cur.overlay, label: cur.label },
   aa_json: AA_JSON, aa_parity_exact: setup.aa_parity_exact, baseline: setup.baseline || null,
-  // A validator that returned nothing still leaves a report that says so.
+  lanes: history, validation_status: status, per_len: val ? val.per_len : null,
+  // A validator that returned nothing still leaves a report that says so; the release stays final.
   report_md: val && val.report_md ? val.report_md : '# hip-ep end-to-end report\n\nThe validator returned ' +
-    'no report; workflow_return.json holds what Setup and Profile measured.\n',
+    'no report, so no candidate was re-measured and the release package stays final. ' +
+    'workflow_return.json holds the lanes\' results.\n',
 };
 const persisted = await agentT(`Write the JSON below verbatim to "${EVAL_DIR}/workflow_return.json" with the Write ` +
   'tool. Then run exactly this command, which saves its report_md as report.md next to it:\n' +

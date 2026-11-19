@@ -19,6 +19,7 @@ import glob
 import hashlib
 import json
 import os
+import shlex
 import subprocess
 import time
 
@@ -156,6 +157,64 @@ def fresh(path):
     if os.path.exists(path):
         os.remove(path)
     return path
+
+
+def export_tree(src, dest, paths):
+    """Copy `paths` as committed at the hip-ep checkout's HEAD (the release tag) into dest.
+    Never the working tree: build_kernels.sh applies each candidate's overlay to it."""
+    os.makedirs(dest, exist_ok=True)
+    tar = subprocess.run(["git", "-C", src, "archive", "--format=tar", "HEAD", *paths],
+                         capture_output=True, check=True).stdout
+    subprocess.run(["tar", "x", "-C", dest], input=tar, check=True)
+
+
+def autotune(op):
+    """An op's autotune dir in the hip-ep tree: its update_lut.py, sweep sources and lut/."""
+    return f"{K}/hip/autotune/{op}"
+
+
+def product_command(build, obj):
+    """The release build's compile command for one object, via `ninja -t commands`.
+    The build dir is configured for one arch (build_kernels.sh), so it has one target."""
+    dirs = glob.glob(os.path.join(build, K, "CMakeFiles", "custom_kernels_*.dir"))
+    if len(dirs) != 1:
+        raise RuntimeError(f"{build} has {len(dirs)} custom_kernels_<arch> targets; expected one")
+    obj_dir = os.path.relpath(dirs[0], build)
+    out = subprocess.run(["ninja", "-C", build, "-t", "commands", f"{obj_dir}/{obj}"],
+                         capture_output=True, text=True, check=True).stdout
+    return out.strip().splitlines()[-1]
+
+
+def compile_flags(command):
+    """(compiler, flags) of a compile command, without its includes, deps, input and output.
+    A flag this does not know keeps its value: the only bare token dropped is the compile input
+    (after -c, or last), so an unknown two-token flag cannot reach the compiler as half of itself."""
+    argv = shlex.split(command)
+    compiler, rest, flags = argv[0], argv[1:], []
+    with_value = {"-o", "-MT", "-MF", "-isystem", "-x", "-I"}
+    i = 0
+    while i < len(rest):
+        a = rest[i]
+        if a in with_value:
+            i += 2
+            continue
+        if a in ("-c", "-MD") or a.startswith("-I"):
+            i += 1
+            continue
+        if not a.startswith("-") and (i == len(rest) - 1 or (i and rest[i - 1] == "-c")):
+            i += 1  # the source file
+            continue
+        flags.append(a)
+        i += 1
+    return compiler, flags
+
+
+def offload_arch(flags):
+    """The --offload-arch= flag of a release compile command, which every HIP build has."""
+    arch = [f for f in flags if f.startswith("--offload-arch=")]
+    if len(arch) != 1:
+        raise RuntimeError(f"expected one --offload-arch= in the release's compile flags, got {arch}")
+    return arch[0]
 
 
 def write_json(path, obj):
