@@ -61,6 +61,9 @@ def _pass(kernels):
             "busy_ns": sum(e - s for s, e, _ in kernels)}
 
 
+LEAD_IN_TOLERANCE = 0.02  # of total trace time; above this a mid-forward marker is refused
+
+
 def phases(rows, gen, n_gens=2):
     """The prefill and decode forwards of the last generation, split at a per-forward marker."""
     ks = sorted((int(r["Start_Timestamp"]), int(r["End_Timestamp"]), r["Kernel_Name"])
@@ -78,19 +81,27 @@ def phases(rows, gen, n_gens=2):
         raise ValueError(f"no kernel is launched {n_gens} x ({gen} + 1) or {n_gens} x {gen} "
                          f"times ({len(ks)} launches; most common: {top})")
     starts = [i for i, n in enumerate(names) if n == marks[0]]
-    # The marker must open a forward: only one-off setup (and the HIP runtime's own copy and
+    # The marker should open a forward: only one-off setup (and the HIP runtime's own copy and
     # fill kernels) may run before its first launch. A kernel of the forward body there means
-    # the marker sits mid-forward and every window would straddle two forwards.
+    # every window starts a little into its forward and carries that lead-in into the previous
+    # one. Some models open each forward with index kernels whose launch counts match no
+    # marker, so no candidate is perfectly clean; tolerate that while the lead-in is a sliver
+    # of the trace, and name it, but refuse once it carries enough time to move a share.
     body = {n for n in names[:starts[0]] if not n.startswith("__amd_rocclr_")} & set(names[starts[0]:])
+    lead_in = sorted(body)
     if body:
-        raise ValueError(f"{marks[0]} does not open a forward: {', '.join(sorted(body)[:3])} "
-                         f"run before its first launch and again after")
+        moved = sum(e - s for s, e, n in ks if base_name(n) in body)
+        total = sum(e - s for s, e, _ in ks) or 1
+        if moved > LEAD_IN_TOLERANCE * total:
+            raise ValueError(f"{marks[0]} does not open a forward: {', '.join(lead_in[:3])} "
+                             f"run before its first launch and again after, and are "
+                             f"{100 * moved / total:.1f}% of the trace")
     bounds = starts + [len(ks)]
     fw = [_pass(ks[a:b]) for a, b in zip(bounds, bounds[1:])][-per_gen:]
     if fw[0]["busy_ns"] < max(p["busy_ns"] for p in fw):
         raise ValueError(f"the first forward of the timed generation is not its largest "
                          f"(marker {marks[0]}), so the prefill cannot be told apart")
-    return {"prefill": fw[0], "decode": fw[1:], "marker": marks[0]}
+    return {"prefill": fw[0], "decode": fw[1:], "marker": marks[0], "marker_lead_in": lead_in}
 
 
 def table(passes, top=15, sources=None):

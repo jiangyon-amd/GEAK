@@ -62,6 +62,31 @@ def test_a_marker_in_the_middle_of_a_forward_is_refused():
         kprof.phases(_trace([LOAD, [fw] + [dec] * 2, [fw] + [dec] * 2]), gen=2)
 
 
+def test_a_negligible_lead_in_before_the_marker_is_tolerated():
+    # Qwen3.8-Flash-Next opens every forward with a handful of tiny index kernels
+    # whose launch counts do not match a per-forward marker, so the only candidate
+    # starts a few launches into the forward. Those kernels are carried into the
+    # previous window, which is harmless when they are a sliver of the trace --
+    # refusing the profile outright left the run with no shares at all.
+    # Twice per forward each, so their launch counts match no per-forward marker.
+    lead = [("gather_rows_vec_kernel(int*)", 2_000), ("elementwise_equal_kernel(int*)", 2_000)] * 2
+    fw = lead + [("elementwise_or_kernel(int*)", 2_000), (GEMM, 60_000_000)]
+    dec = lead + [("elementwise_or_kernel(int*)", 2_000), (GEMV, 3_000_000)]
+    ph = kprof.phases(_trace([LOAD, [fw] + [dec] * 2, [fw] + [dec] * 2]), gen=2)
+    assert ph["marker"] == "elementwise_or_kernel"
+    assert len(ph["decode"]) == 2
+    assert set(ph["marker_lead_in"]) == {"gather_rows_vec_kernel", "elementwise_equal_kernel"}
+
+
+def test_a_lead_in_that_carries_real_work_is_still_refused():
+    # A marker sitting after the GEMM would move most of the forward into the
+    # previous window, and then no share means anything.
+    fw = [(GEMM, 60_000_000), ("final_norm(float*)", 10_000)]
+    dec = [(GEMV, 3_000_000), ("final_norm(float*)", 10_000)]
+    with pytest.raises(ValueError, match="final_norm does not open a forward"):
+        kprof.phases(_trace([LOAD, [fw] + [dec] * 2, [fw] + [dec] * 2]), gen=2)
+
+
 def test_phases_accept_gen_forwards_per_generation():
     gen = [PREFILL] + [DECODE] * 3
     ph = kprof.phases(_trace([LOAD, gen, gen]), gen=4)
