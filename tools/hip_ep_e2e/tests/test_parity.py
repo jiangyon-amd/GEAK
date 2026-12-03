@@ -37,11 +37,28 @@ def _dump(path, seed=0, flip=0, noise=0.0, kernel_lib="/pkg/a/lib/libk.so", ids_
             argmax[:flip] = (argmax[:flip] + 1) % V
         pos = np.linspace(0, 199, 8).round().astype(np.int64)
         arrays.update({f"ids_{i}": ids, f"argmax_{i}": argmax, f"pos_{i}": pos,
-                       f"logits_{i}": logits[pos].astype(np.float16),
+                       f"logits_{i}": logits[pos].astype(np.float32),
                        f"dargmax_{i}": dlogits.argmax(-1).astype(np.int32),
-                       f"dlogits_{i}": dlogits.astype(np.float16)})
+                       f"dlogits_{i}": dlogits.astype(np.float32)})
     np.savez(path, **arrays)
     return str(path)
+
+
+def test_a_non_finite_logit_is_reported_rather_than_turning_relL2_into_nan(tmp_path):
+    # Dumping logits as float16 overflowed to inf on Qwen3.8-Flash-Next. inf - inf
+    # is nan, which poisoned relL2 while `worst` stayed 0.0 (Python's max(0.0, nan)
+    # is 0.0), so an A/A of one library against its own rebuild reported FAIL with
+    # relL2 nan and no clue why. Say what is wrong instead.
+    a, b = tmp_path / "a.npz", tmp_path / "b.npz"
+    _dump(a)
+    _dump(b, kernel_lib="/pkg/b/lib/libk.so")
+    d = dict(np.load(a))
+    poisoned = d["logits_0"].copy()
+    poisoned[0, 0] = np.inf
+    d["logits_0"] = poisoned
+    np.savez(a, **d)
+    with pytest.raises(ValueError, match="non-finite"):
+        parity.compare(str(a), str(b))
 
 
 def test_identical_is_exact(tmp_path):

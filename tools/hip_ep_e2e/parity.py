@@ -41,6 +41,11 @@ def compare(path_a, path_b):
         for key in ("logits", "dlogits"):
             x = a[f"{key}_{i}"].astype(np.float32)
             y = b[f"{key}_{i}"].astype(np.float32)
+            # inf - inf is nan, and nan then hides: it poisons relL2 while
+            # Python's max(worst, nan) keeps returning worst. Fail loudly.
+            for side, v in (("a", x), ("b", y)):
+                if not np.isfinite(v).all():
+                    raise ValueError(f"text {i}: {key} in dump {side} holds non-finite values")
             d2 = ((x - y) ** 2).sum(-1)
             r2 = (x ** 2).sum(-1)
             diff2 += float(d2.sum())

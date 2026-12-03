@@ -75,7 +75,7 @@ def main():
         lg = _logits(gen)
         pos = prefill_rows(lg.shape[0], T)
         arrays.update({f"ids_{i}": ids, f"argmax_{i}": lg.argmax(-1).astype(np.int32),
-                       f"pos_{i}": pos, f"logits_{i}": lg[pos].astype(np.float16)})
+                       f"pos_{i}": pos, f"logits_{i}": lg[pos].astype(np.float32)})
         del gen, lg
 
         gen = _generator(model, T)
@@ -86,7 +86,7 @@ def main():
             steps.append(_logits(gen)[-1])
         dl = np.stack(steps)
         arrays.update({f"dargmax_{i}": dl.argmax(-1).astype(np.int32),
-                       f"dlogits_{i}": dl.astype(np.float16)})
+                       f"dlogits_{i}": dl.astype(np.float32)})
         del gen
         print(f"[parity_dump] text {i}: {T} tokens, vocab {dl.shape[-1]}", flush=True)
 
