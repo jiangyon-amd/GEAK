@@ -101,6 +101,12 @@ def pkg_env(env, home, extra=None):
     out = {k: v for k, v in os.environ.items()
            if not k.startswith(("HIPDNN_", "LD_LIBRARY_PATH", "LD_PRELOAD"))}
     out.update(HOME=home, TMPDIR=tmp, THEROCK_DIST=env.therock)
+    # An inherited LD_PRELOAD is dropped above so the caller's environment cannot
+    # leak into package runs. HIPEP_PRELOAD is the deliberate way back in: a model
+    # whose largest initializer does not fit the host's commit limit needs a shim
+    # to serve that one allocation (see README, "models that need a preload").
+    if preload := os.environ.get("HIPEP_PRELOAD"):
+        out["LD_PRELOAD"] = preload
     out.update(extra or {})
     return out
 

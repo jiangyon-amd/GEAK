@@ -40,6 +40,11 @@ const TOOL_ENV = {
   HIPEP_PKG: BASE_PKG, HIPEP_THEROCK: need('therock'), HIPEP_SYSROOT: need('sysroot'),
   HIPEP_PY: need('py314'), HIPEP_SRC: need('hipep_src'), HIPEP_BUILD: need('hipep_build'),
 };
+// Optional: a model whose largest single initializer exceeds the host's commit
+// limit cannot be loaded without a shim serving that one allocation. The path is
+// passed through to hipep_env.pkg_env as LD_PRELOAD for every package run, so the
+// baseline and every candidate load the same way.
+if (A.preload) TOOL_ENV.HIPEP_PRELOAD = String(A.preload);
 const LENS = String(A.lens || '1024,2048');
 const GEN = parseInt(A.gen != null ? A.gen : 128, 10);
 const REPS = parseInt(A.reps != null ? A.reps : 3, 10);

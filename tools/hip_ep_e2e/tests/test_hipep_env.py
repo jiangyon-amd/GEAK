@@ -105,6 +105,26 @@ def test_package_runs_get_their_own_home_and_temp_dir(tmp_path, monkeypatch):
     assert "HIPDNN_MATMUL_AUTOTUNE_MODE" not in e and "LD_PRELOAD" not in e
 
 
+def test_a_model_needing_a_host_allocation_shim_can_ask_for_one(tmp_path, monkeypatch):
+    # Qwen3.8-Flash-Next's engram table is a single 47.7GB initializer, so ORT's
+    # one allocation for it exceeds the host commit limit on a box that gives most
+    # of its unified memory to VRAM. Such a run needs an LD_PRELOAD shim. An
+    # LD_PRELOAD inherited from the caller is still dropped, because it would
+    # otherwise leak into every package run; only the explicit knob gets through.
+    monkeypatch.setenv("LD_PRELOAD", "/inherited.so")
+    monkeypatch.setenv("HIPEP_PRELOAD", "/scratch/bigalloc.so")
+    env = hipep_env.Env(pkg="/p", therock="/tr", sysroot="/s")
+    e = hipep_env.pkg_env(env, str(tmp_path / "home"))
+    assert e["LD_PRELOAD"] == "/scratch/bigalloc.so"
+
+
+def test_an_unset_shim_leaves_the_run_without_a_preload(tmp_path, monkeypatch):
+    monkeypatch.setenv("LD_PRELOAD", "/inherited.so")
+    monkeypatch.delenv("HIPEP_PRELOAD", raising=False)
+    env = hipep_env.Env(pkg="/p", therock="/tr", sysroot="/s")
+    assert "LD_PRELOAD" not in hipep_env.pkg_env(env, str(tmp_path / "home"))
+
+
 def test_the_kernel_library_is_the_one_the_package_ships(tmp_path):
     (tmp_path / "lib").mkdir()
     with pytest.raises(RuntimeError, match="expected one"):
