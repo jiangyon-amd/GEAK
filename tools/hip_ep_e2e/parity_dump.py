@@ -27,6 +27,19 @@ def _generator(model, n_tokens):
     return og.Generator(model, p)
 
 
+def prefill_rows(n_rows, want):
+    """Rows of the prefill logits to compare, as indices into what the model
+    returned. An export that emits the whole sequence gives `want` rows and we
+    take SAMPLE of them evenly. Some exports emit only the final position and so
+    give one row; that row is still the output of the entire prefill, so it is
+    compared on its own rather than failing the run."""
+    if n_rows == want:
+        return np.linspace(0, want - 1, SAMPLE).round().astype(np.int64)
+    if n_rows == 1:
+        return np.zeros(1, dtype=np.int64)
+    raise SystemExit(f"model returned logits for {n_rows} of {want} positions")
+
+
 def _logits(gen):
     lg = np.asarray(gen.get_output("logits"))
     return lg.reshape(-1, lg.shape[-1])
@@ -60,9 +73,7 @@ def main():
         gen = _generator(model, T)
         gen.append_tokens(ids)
         lg = _logits(gen)
-        if lg.shape[0] != T:
-            raise SystemExit(f"model returned logits for {lg.shape[0]} of {T} positions")
-        pos = np.linspace(0, T - 1, SAMPLE).round().astype(np.int64)
+        pos = prefill_rows(lg.shape[0], T)
         arrays.update({f"ids_{i}": ids, f"argmax_{i}": lg.argmax(-1).astype(np.int32),
                        f"pos_{i}": pos, f"logits_{i}": lg[pos].astype(np.float16)})
         del gen, lg
