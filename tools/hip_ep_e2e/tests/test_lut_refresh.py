@@ -45,12 +45,20 @@ def _src(tmp_path):
     return src
 
 
+def _genai_config(model, decoder_filename):
+    (model / "genai_config.json").write_text(json.dumps({"model": {"decoder": {
+        "filename": decoder_filename,
+        "num_attention_heads": 24, "num_key_value_heads": 4, "head_size": 128,
+    }}}))
+
+
 def test_extract_shapes_sees_only_the_decoder(tmp_path):
     src = _src(tmp_path)
     model = tmp_path / "qwen-27b"
     model.mkdir()
     (model / "model.onnx").write_text("g")
     (model / "mtp.onnx").write_text("g")
+    _genai_config(model, "model.onnx")
     out = tmp_path / "out"
     out.mkdir()
     csv, rows = lut_refresh.extract_shapes(str(src), str(model), str(out), str(out / "log"))
@@ -58,6 +66,24 @@ def test_extract_shapes_sees_only_the_decoder(tmp_path):
     assert rows == 1
     with open(csv) as f:
         assert f.read().splitlines()[1:] == ["qwen-27b/model.onnx,5120,34816,4,32,0,1"]
+
+
+def test_extract_shapes_follows_the_config_when_the_decoder_is_not_model_onnx(tmp_path):
+    # Most OGA exports in hip-ep's docs/models.json name the decoder text.onnx and
+    # keep model.onnx for something else or not at all; Qwen3.8-27B is the exception.
+    # Reading the name from genai_config.json is what makes those models work.
+    src = _src(tmp_path)
+    model = tmp_path / "flash-next"
+    model.mkdir()
+    (model / "text.onnx").write_text("g")
+    (model / "vision.onnx").write_text("g")
+    _genai_config(model, "text.onnx")
+    out = tmp_path / "out"
+    out.mkdir()
+    csv, rows = lut_refresh.extract_shapes(str(src), str(model), str(out), str(out / "log"))
+    assert rows == 1
+    with open(csv) as f:
+        assert f.read().splitlines()[1:] == ["flash-next/text.onnx,5120,34816,4,32,0,1"]
 
 
 def test_private_tree_starts_from_the_tag(tmp_path):

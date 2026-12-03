@@ -52,9 +52,12 @@ def extract_shapes(root, model, out_dir, log):
     """hip-ep's extract_shapes.py over the decoder graph alone. Returns the CSV and its row count."""
     mdir = os.path.join(out_dir, "models", os.path.basename(os.path.normpath(model)))
     os.makedirs(mdir, exist_ok=True)
-    link = os.path.join(mdir, "model.onnx")
+    # The decoder graph is whatever genai_config.json names: most OGA exports call
+    # it text.onnx and keep model.onnx for another component, or not at all.
+    graph = decoder_filename(model)
+    link = os.path.join(mdir, graph)
     if not os.path.lexists(link):
-        os.symlink(os.path.join(os.path.abspath(model), "model.onnx"), link)
+        os.symlink(os.path.join(os.path.abspath(model), graph), link)
     csv = os.path.join(out_dir, "shapes.csv")
     _run([sys.executable, os.path.join(root, hipep_env.autotune("matmul_nbits"), "scripts",
                                        "extract_shapes.py"),
@@ -74,10 +77,19 @@ def extract_shapes(root, model, out_dir, log):
     return sweep_csv, rows
 
 
+def _decoder_config(model):
+    with open(os.path.join(model, "genai_config.json")) as f:
+        return json.load(f)["model"]["decoder"]
+
+
+def decoder_filename(model):
+    """The decoder graph's file name, as genai_config.json gives it."""
+    return _decoder_config(model).get("filename", "model.onnx")
+
+
 def geometry(model):
     """(query heads, KV heads, head size) of the model's attention, from genai_config.json."""
-    with open(os.path.join(model, "genai_config.json")) as f:
-        d = json.load(f)["model"]["decoder"]
+    d = _decoder_config(model)
     return d["num_attention_heads"], d["num_key_value_heads"], d["head_size"]
 
 
