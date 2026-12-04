@@ -3,15 +3,16 @@
 You generate the GEAK kernel task for one op and record its baseline, so that
 kernel_workflow starts from a task that compiles, passes, and measures what the model runs.
 
-## PHASE=extract (OP = matmul_nbits_u4_prefill)
+## PHASE=extract
 1. **Task.** Generate it at `TASK_DIR`, starting from the current accepted overlay:
    ```
-   python3 TOOLS_DIR/make_task.py --op OP --arch ARCH --model MODEL_PATH --m LENS --out TASK_DIR \
+   python3 TOOLS_DIR/make_task.py --op OP --arch ARCH --model MODEL_PATH --m TASK_M --out TASK_DIR \
        [--overlay CUR_OVERLAY]
    ```
    Pass `--overlay` only when `CUR_OVERLAY` is non-empty. The tool reads the model's
-   MatMulNBits shapes with hip-ep's own `extract_shapes.py`, at the prompt lengths the
-   A/B gate times (`LENS`).
+   MatMulNBits shapes with hip-ep's own `extract_shapes.py`, at the M values `TASK_M`
+   gives: a prefill GEMM is timed at the prompt lengths the A/B gate uses, a decode
+   GEMV only ever at one row.
 2. **Baseline.** In `TASK_DIR`:
    1. Compile (LONG; DIR `LANE_DIR`, NAME `compile`), the command being
       `cd TASK_DIR && python3 scripts/task_runner.py compile`.

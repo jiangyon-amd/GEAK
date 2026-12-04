@@ -31,10 +31,11 @@ const ARGS = { model_path: '/m/q27b', hipep_pkg: '/pkg/rel', tools_dir: '/geak/t
   hipep_build: '/build' };
 
 function sandbox(answers) {
-  const calls = { phases: [], agents: [], prompts: {}, schemas: {}, workflows: [] };
+  const calls = { phases: [], agents: [], prompts: {}, allPrompts: {}, schemas: {}, workflows: [] };
   const agent = async (prompt, opts) => {
     calls.agents.push(opts.label);
     calls.prompts[opts.label] = prompt;
+    (calls.allPrompts[opts.label] ||= []).push(prompt);
     calls.schemas[opts.label] = opts.schema;
     const a = answers[opts.label];
     return typeof a === 'function' ? a(prompt) : a;
@@ -72,8 +73,10 @@ const ANSWERS = {
   console.log('\n# tuning accepted, kernel candidate rejected at the gate');
   let sb = sandbox(ANSWERS);
   let ret = await go(sb);
+  const sb0 = sb;  // the one run where both kernel ops qualify, kept for per-op checks
   ok(JSON.stringify(sb.calls.phases) === JSON.stringify(
-    ['Setup', 'Profile', 'Strategize', 'Tuning', 'HeadKernel', 'Integrate', 'Validate']), 'phases run in order');
+    ['Setup', 'Profile', 'Strategize', 'Tuning', 'HeadKernel', 'Integrate', 'HeadKernel', 'Integrate', 'Validate']),
+  'phases run in order, HeadKernel/Integrate once per qualifying kernel op');
   ok(/BASE_PKG: \/pkg\/rel/.test(sb.calls.prompts['tuner:tuning']) && /AA_JSON: \/aa\/ab\.json/.test(sb.calls.prompts['tuner:tuning']),
     "the candidate is gated against the release, with the A/A's noise band");
   ok(ret.final_pkg === '/pkg/lut1' && ret.final_overlay === '/o/lut' && ret.final_label === 'tuning',
@@ -102,13 +105,19 @@ const ANSWERS = {
   ok(toolEnv.HIPEP_PKG === '/pkg/rel', 'HIPEP_PKG is the release package');
 
   console.log('\n# the kernel lane');
-  ok(sb.calls.workflows.length === 1, 'kernel_workflow is called once');
-  const kw = sb.calls.workflows[0];
+  // decode GEMV is 93% of decode and prefill WMMA 82% of prefill, so both qualify
+  // and the decode op, having the larger share, goes first.
+  ok(sb.calls.workflows.length === 2, 'kernel_workflow runs once per qualifying op');
+  ok(/matmul_nbits_u4_decode_task$/.test(sb.calls.workflows[0].args.kernel_path) &&
+     /matmul_nbits_u4_prefill_task$/.test(sb.calls.workflows[1].args.kernel_path),
+  'kernel ops run in share order, largest first');
+  const kw = sb.calls.workflows[1];
   ok(kw.spec.scriptPath === '/geak/kernel_workflow/kernel_lane.js',
     'the kernel lane worker is called directly (the dispatcher would nest a third level)');
-  ok(kw.args.kernel_path === '/exp/e2e_q27b/lanes/1_kernel/matmul_nbits_u4_prefill_task' &&
-    /TASK_DIR: \/exp\/e2e_q27b\/lanes\/1_kernel\/matmul_nbits_u4_prefill_task/.test(sb.calls.prompts['extractor:extract']),
-  'the task dir is named after the op, which names the kernel in the experience store');
+  ok(kw.args.kernel_path === '/exp/e2e_q27b/lanes/1_kernel_matmul_nbits_u4_prefill/matmul_nbits_u4_prefill_task' &&
+    /TASK_DIR: \/exp\/e2e_q27b\/lanes\/1_kernel_matmul_nbits_u4_prefill\/matmul_nbits_u4_prefill_task/.test(
+      sb.calls.prompts['extractor:extract']),
+  'each op gets its own lane dir, and the task dir names the kernel in the experience store');
   ok(kw.args.target_language === 'hip' && kw.args.mode === 'optimize', 'the lane optimizes HIP');
   ok(kw.args.workload_spec_path === '/task/workload.json' && kw.args.task === 'prefill WMMA',
     'the kernel lane gets the workload and the steer');
@@ -129,8 +138,9 @@ const ANSWERS = {
   ok(/roles\/tuner\.md/.test(integrator) && /parity stays\s+against `BASE_PKG`/.test(integrator) &&
     /parity\.py --model MODEL_PATH --base BASE_PKG --cand LANE_DIR\/pkg \\\n\s+--out LANE_DIR\/parity --lens LENS/.test(tuner),
   'kernel candidates are checked for parity against the release, at the timed lengths');
-  ok(ret.lanes.length === 2 && ret.lanes[1].result.reason === 'inside noise' && ret.final_label === 'tuning',
-    'a rejected kernel candidate leaves the tuning package final');
+  ok(ret.lanes.length === 3 && ret.lanes.slice(1).every((l) => l.result.reason === 'inside noise') &&
+     ret.final_label === 'tuning',
+  'rejected kernel candidates leave the tuning package final');
 
   sb = sandbox({ ...ANSWERS, 'integrator:integrate': { ...ANSWERS['integrator:integrate'], accepted: true, reason: 'TTFT -3%' } });
   ret = await go(sb);
@@ -148,9 +158,12 @@ const ANSWERS = {
   ret = await go(sb);
   ok(sb.calls.workflows.length === 0 && /^the task failed at baseline: fail: performance/.test(ret.lanes[1].result.reason),
     'a task that fails at baseline (any step) runs no kernel lane');
-  ok(/LENS: 1024,2048/.test(sb.calls.prompts['extractor:extract']) &&
-    /make_task\.py --op OP --arch ARCH --model MODEL_PATH --m LENS/.test(fs.readFileSync(path.join(HERE, 'roles', 'extractor.md'), 'utf8')),
-  'the task times the lengths the A/B gate times');
+  ok(/make_task\.py --op OP --arch ARCH --model MODEL_PATH --m TASK_M/.test(
+    fs.readFileSync(path.join(HERE, 'roles', 'extractor.md'), 'utf8')),
+  'the task is built at the M its op asks for');
+  const extracts = sb0.calls.allPrompts['extractor:extract'];
+  ok(extracts.length === 2 && /TASK_M: 1\n/.test(extracts[0]) && /TASK_M: 1024,2048\n/.test(extracts[1]),
+  'a decode GEMV task is built at one row, a prefill GEMM at the gate prompt lengths');
   for (const status of ['flagged', 'unknown']) {
     sb = sandbox({ ...ANSWERS, kernel: { ...ANSWERS.kernel, validation_status: status } });
     ret = await go(sb);
@@ -198,12 +211,13 @@ const ANSWERS = {
   console.log('\n# the lane threshold');
   sb = sandbox({ ...ANSWERS, 'profiler:profile': { ...ANSWERS['profiler:profile'],
     prefill: [{ base: 'MatMulNBitsWMMA_NoZP', share: 0.12 }, { base: 'gqa_flash_prefill_v6x_kernel', share: 0.07 }],
-    decode: [{ base: 'matmul_nbits_gemv_dp4a_kernel', share: 0.9 }, { base: 'gqa_flash_decode_kernel', share: 0.05 }] } });
+    decode: [{ base: 'matmul_nbits_gemv_dp4a_kernel', share: 0.11 }, { base: 'gqa_flash_decode_kernel', share: 0.05 }] } });
   ret = await go(sb);
   ok(!sb.calls.phases.includes('Tuning') && !sb.calls.phases.includes('HeadKernel') && sb.calls.workflows.length === 0,
     'under 20% in every phase: no lane runs');
-  ok(ret.lanes.length === 2 && /^not run: no tunable op holds 20\.0% of a phase/.test(ret.lanes[0].result.reason) &&
-    /^not run: matmul_nbits_u4_prefill is 12\.0% of its phase, under 20\.0%/.test(ret.lanes[1].result.reason),
+  ok(ret.lanes.length === 3 && /^not run: no tunable op holds 20\.0% of a phase/.test(ret.lanes[0].result.reason) &&
+    ret.lanes.slice(1).some((l) => /^not run: matmul_nbits_u4_prefill is 12\.0% of its phase, under 20\.0%/.test(l.result.reason)) &&
+    ret.lanes.slice(1).some((l) => /^not run: matmul_nbits_u4_decode is 11\.0% of its phase, under 20\.0%/.test(l.result.reason)),
   'each lane carries its reason to the report');
   ok(sb.calls.agents.includes('validator:validate') && ret.final_pkg === '/pkg/rel', 'the run still validates and reports');
   sb = sandbox({ ...ANSWERS, 'profiler:profile': { ...ANSWERS['profiler:profile'],
@@ -221,7 +235,7 @@ const ANSWERS = {
     /^not run: matmul_nbits_u4_prefill is 10\.0%/.test(ret.lanes[1].result.reason),
   "each lane goes by its own ops: gqa's decode share tunes gqa, and no kernel lane runs on a 10% GEMM");
   sb = sandbox({ ...ANSWERS, 'profiler:profile': { ...ANSWERS['profiler:profile'],
-    prefill: [{ base: 'MatMulNBitsFp16GEMM', share: 0.9 }] } });
+    prefill: [{ base: 'MatMulNBitsFp16GEMM', share: 0.9 }], decode: [] } });
   await go(sb);
   ok(!sb.calls.agents.includes('tuner:tuning') && sb.calls.workflows.length === 0,
     'a kernel no table and no task covers does not count');

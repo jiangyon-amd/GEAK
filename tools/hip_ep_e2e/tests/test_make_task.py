@@ -35,6 +35,30 @@ q27b-mtp,5120,34816,4,32,0,32
 
 
 
+DECODE_OP = "matmul_nbits_u4_decode"
+
+
+def test_the_decode_op_shares_the_source_and_leaf_but_edits_no_header():
+    # On Qwen3.8-Flash-Next the decode GEMV is 49.7% of decode time, the single
+    # largest item in the model, and matmul_nbits_gemv_dp4a_kernel is written
+    # straight into matmul_nbits_kernel.hip -- there is no core header for it, so
+    # the op has to work with an empty headers list. The leaf is the same one the
+    # prefill op uses; what differs is the M it is driven at.
+    pre, dec = make_task.OPS[OP], make_task.OPS[DECODE_OP]
+    assert dec["kernel"] == pre["kernel"]
+    assert dec["headers"] == []
+    assert make_task.editable(dec) == [dec["kernel"]]
+    assert dec["test_cpp"] == pre["test_cpp"]
+    assert (pre["phase"], dec["phase"]) == ("prefill", "decode")
+    assert dec["autotune"] == pre["autotune"]
+
+
+def test_the_decode_op_may_not_edit_the_entry_points_its_callers_bind_to():
+    dec = make_task.OPS[DECODE_OP]
+    assert "hip_matmul_nbits_dp4a" in dec["frozen"]
+    assert all(t not in dec["frozen"] for t in dec["targets"])
+
+
 def test_read_shapes_sums_calls_per_shape(tmp_path):
     p = tmp_path / "s.csv"
     p.write_text(SHAPES)

@@ -59,6 +59,28 @@ OPS = {
         "qmoe": {"test_cpp": f"{K}/unit_test/qmoe_ragged_mm/{LEAF}/test_qmoe_ragged_mm.cpp",
                  "sources": [f"{K}/hip/qmoe_ragged_mm_kernel.hip", f"{K}/hip/qmoe_kernel.hip"]},
     },
+    "matmul_nbits_u4_decode": {
+        "kernel": f"{K}/hip/matmul_nbits_kernel.hip",
+        # The dp4a GEMV is written straight into the .hip: unlike the prefill GEMM
+        # there is no core header to edit, so the op has nothing but its source.
+        "headers": [],
+        "includes": r"matmul_nbits_gemv_dp4a_kernel",
+        # The GEMV and the i8 activation quantizer it is paired with.
+        "targets": ["matmul_nbits_gemv_dp4a_kernel", "matmul_nbits_quant_act_i8_kernel"],
+        "frozen": ["hip_matmul_nbits", "hip_matmul_nbits_dp4a"],
+        "autotune": "matmul_nbits",
+        "title": "hip-ep matmul_nbits u4 decode GEMV",
+        "dtypes": ["fp16", "u4"], "phase": "decode",
+        "kernel_name": "matmul_nbits_gemv_dp4a (u4 decode)",
+        "short_name": "matmul_nbits_gemv_dp4a",
+        "classification": "gemv",
+        "generated_header": "matmul_nbits_autotune_generated.h",
+        # Same leaf as the prefill op; the difference is the M it is driven at.
+        "test_cpp": f"{K}/unit_test/matmul_nbits/{LEAF}/test_matmul_nbits.cpp",
+        # Editing the .hip also recompiles the qmoe leaves, which call into it.
+        "qmoe": {"test_cpp": f"{K}/unit_test/qmoe_ragged_mm/{LEAF}/test_qmoe_ragged_mm.cpp",
+                 "sources": [f"{K}/hip/qmoe_ragged_mm_kernel.hip", f"{K}/hip/qmoe_kernel.hip"]},
+    },
 }
 
 

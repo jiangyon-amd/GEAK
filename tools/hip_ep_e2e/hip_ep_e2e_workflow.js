@@ -62,11 +62,16 @@ const MIN_SHARE = 0.2;
 const MAX_BAND = 0.05;
 const KERNEL_BUDGET = parseInt(A.kernel_budget != null ? A.kernel_budget : 6, 10);
 const KERNEL_HOURS = Number(A.kernel_hours != null ? A.kernel_hours : 6);
-// The op the kernel lane has a GEAK task for (make_task.py --op), the kernels its editable sources
-// compile, and the autotune tables to re-sweep on the edited kernel. It runs under the same
-// MIN_SHARE rule as the tuning lane.
-const KERNEL_OP = { op: 'matmul_nbits_u4_prefill', kernels: /^MatMulNBitsWMMA/, phases: ['prefill'],
-  retune: ['matmul_nbits'] };
+// The ops the kernel lane has a GEAK task for (make_task.py --op): the kernels each one's editable
+// sources compile, the phases those kernels run in, the autotune tables to re-sweep after editing,
+// and the M the task is built at -- a prefill GEMM is timed at the gate's prompt lengths, while a
+// decode GEMV only ever sees one row. Each runs under the same MIN_SHARE rule as the tuning lane.
+const KERNEL_OPS = [
+  { op: 'matmul_nbits_u4_prefill', kernels: /^MatMulNBitsWMMA/, phases: ['prefill'],
+    retune: ['matmul_nbits'], m: null },
+  { op: 'matmul_nbits_u4_decode', kernels: /^matmul_nbits_gemv_dp4a/, phases: ['decode'],
+    retune: ['matmul_nbits'], m: '1' },
+];
 const AGENT_RETRIES = 2;
 const MIN = 60000;
 
@@ -187,9 +192,10 @@ const noisy = Math.max(Number(band.ttft) || 0, Number(band.decode) || 0) > MAX_B
     `${pct(MAX_BAND)}: the machine is too noisy to measure a lane; rerun when it is quiet` : '';
 if (noisy) log(noisy);
 const tuneOps = noisy ? [] : TUNABLE.map((t) => t.op).filter((op) => shares[op] >= MIN_SHARE);
-const kernelShare = shareOf(KERNEL_OP);
+const kernelShares = new Map(KERNEL_OPS.map((o) => [o.op, shareOf(o)]));
 log(`largest phase share per tunable op: ${TUNABLE.map((t) => `${t.op} ${pct(shares[t.op])}`).join(', ')}; ` +
-  `kernel lane op ${KERNEL_OP.op} ${pct(kernelShare)} (a lane needs ${pct(MIN_SHARE)})`);
+  `kernel lane ops ${KERNEL_OPS.map((o) => `${o.op} ${pct(kernelShares.get(o.op))}`).join(', ')} ` +
+  `(a lane needs ${pct(MIN_SHARE)})`);
 
 // The current accepted state: each candidate is gated against it, and parity is always checked
 // against the release, so accepted changes cannot drift step by step.
@@ -213,21 +219,24 @@ if (tuneOps.length) {
     reason: noisy || `not run: no tunable op holds ${pct(MIN_SHARE)} of a phase` } });
 }
 
-async function kernelLane() {
+async function kernelLane(KERNEL_OP) {
+  const kernelShare = kernelShares.get(KERNEL_OP.op);
   const entry = (result, extra = {}) => ({ lane: 'kernel', op: KERNEL_OP.op, share: kernelShare, ...extra, result });
   if (noisy || kernelShare < MIN_SHARE) {
     return entry({ accepted: false,
       reason: noisy || `not run: ${KERNEL_OP.op} is ${pct(kernelShare)} of its phase, under ${pct(MIN_SHARE)}` });
   }
   phase('HeadKernel');
-  const laneDir = `${EVAL_DIR}/lanes/1_kernel`;
+  // One directory per op: two ops editing the same source must not share an overlay.
+  const laneDir = `${EVAL_DIR}/lanes/1_kernel_${KERNEL_OP.op}`;
   // kernel_lane.js names the kernel after the task dir (minus `_task`); the name addresses the
   // experience store.
   const taskDir = `${laneDir}/${KERNEL_OP.op}_task`;
   const ex = await agentT(roleAgent('extractor', 'extract',
     'Generate the GEAK kernel task for this op and record its baseline.', {
       EVAL_DIR, LANE_DIR: laneDir, TASK_DIR: taskDir, OP: KERNEL_OP.op, MODEL_PATH,
-      CUR_OVERLAY: cur.overlay, LENS, TOOLS_DIR, TOOL_ENV, ARCH: setup.device_gfx,
+      CUR_OVERLAY: cur.overlay, LENS, TASK_M: KERNEL_OP.m || LENS, TOOLS_DIR, TOOL_ENV,
+      ARCH: setup.device_gfx,
     }), { label: 'extractor:extract', phase: 'HeadKernel', schema: S({
     status: str, workload_json: str, steer: str,
   }, ['status', 'workload_json']) }, 60 * MIN);
@@ -283,7 +292,10 @@ async function kernelLane() {
   return entry(ig || { accepted: false, reason: 'the integrator returned no result' },
     { kernel, deadline_epoch: deadlineEpoch });
 }
-history.push(await kernelLane());
+// Ops run in share order, biggest first, and an accepted one becomes the base of the next.
+for (const op of [...KERNEL_OPS].sort((a, b) => kernelShares.get(b.op) - kernelShares.get(a.op))) {
+  history.push(await kernelLane(op));
+}
 
 // ===========================================================================
 phase('Validate');
