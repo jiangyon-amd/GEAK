@@ -41,11 +41,17 @@ def compare(path_a, path_b):
         for key in ("logits", "dlogits"):
             x = a[f"{key}_{i}"].astype(np.float32)
             y = b[f"{key}_{i}"].astype(np.float32)
-            # inf - inf is nan, and nan then hides: it poisons relL2 while
-            # Python's max(worst, nan) keeps returning worst. Fail loudly.
-            for side, v in (("a", x), ("b", y)):
-                if not np.isfinite(v).all():
-                    raise ValueError(f"text {i}: {key} in dump {side} holds non-finite values")
+            # A model need not write every vocab slot: Qwen3.8-Flash-Next leaves its
+            # ngram placeholders unwritten, so 77% of each row reads back as nan on
+            # both sides. Those carry no information and are skipped. A slot one side
+            # filled and the other did not is a real disagreement, and nan must never
+            # reach the arithmetic: it poisons relL2 while Python's max(worst, nan)
+            # keeps returning worst, so the failure would show up with no number.
+            finite = np.isfinite(x)
+            if not np.array_equal(finite, np.isfinite(y)):
+                raise ValueError(f"text {i}: {key} differ in which entries are finite")
+            x = np.where(finite, x, 0.0)
+            y = np.where(finite, y, 0.0)
             d2 = ((x - y) ** 2).sum(-1)
             r2 = (x ** 2).sum(-1)
             diff2 += float(d2.sum())

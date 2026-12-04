@@ -44,20 +44,35 @@ def _dump(path, seed=0, flip=0, noise=0.0, kernel_lib="/pkg/a/lib/libk.so", ids_
     return str(path)
 
 
-def test_a_non_finite_logit_is_reported_rather_than_turning_relL2_into_nan(tmp_path):
-    # Dumping logits as float16 overflowed to inf on Qwen3.8-Flash-Next. inf - inf
-    # is nan, which poisoned relL2 while `worst` stayed 0.0 (Python's max(0.0, nan)
-    # is 0.0), so an A/A of one library against its own rebuild reported FAIL with
-    # relL2 nan and no clue why. Say what is wrong instead.
+def _poison(path, key, cols, value=np.nan):
+    d = dict(np.load(path))
+    v = d[key].copy()
+    v[..., cols] = value
+    d[key] = v
+    np.savez(path, **d)
+
+
+def test_slots_the_model_never_writes_are_skipped_on_both_sides(tmp_path):
+    # Qwen3.8-Flash-Next leaves 77% of its 248320 vocab slots unwritten -- they are
+    # ngram placeholders the EP does not compute -- so those logits read back as nan
+    # on both sides. Comparing only what the model actually produced is the point;
+    # refusing the dump would make parity unusable for this model.
     a, b = tmp_path / "a.npz", tmp_path / "b.npz"
     _dump(a)
     _dump(b, kernel_lib="/pkg/b/lib/libk.so")
-    d = dict(np.load(a))
-    poisoned = d["logits_0"].copy()
-    poisoned[0, 0] = np.inf
-    d["logits_0"] = poisoned
-    np.savez(a, **d)
-    with pytest.raises(ValueError, match="non-finite"):
+    for p in (a, b):
+        _poison(p, "logits_0", slice(0, V // 2))
+    c = parity.compare(str(a), str(b))
+    assert c["exact"] is True
+    assert c["relL2"] == 0.0
+
+
+def test_a_slot_one_side_filled_and_the_other_did_not_is_a_mismatch(tmp_path):
+    a, b = tmp_path / "a.npz", tmp_path / "b.npz"
+    _dump(a)
+    _dump(b, kernel_lib="/pkg/b/lib/libk.so")
+    _poison(a, "logits_0", slice(0, 4))
+    with pytest.raises(ValueError, match="differ in which entries are finite"):
         parity.compare(str(a), str(b))
 
 

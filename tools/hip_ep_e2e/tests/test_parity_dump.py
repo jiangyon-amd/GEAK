@@ -31,6 +31,19 @@ def test_an_export_returning_only_the_last_position_compares_that_one():
     assert idx.tolist() == [0]
 
 
+def test_argmax_ignores_slots_the_model_never_wrote():
+    # np.argmax returns the first nan's index, so on Qwen3.8-Flash-Next -- which
+    # leaves 77% of its vocab slots unwritten -- both sides agreed on the same
+    # meaningless slot and parity's top-1 read 1.0000 while comparing nothing.
+    row = np.array([[np.nan, 1.0, np.nan, 7.0, 2.0]])
+    assert parity_dump.written_argmax(row).tolist() == [3]
+
+
+def test_argmax_is_unchanged_when_every_slot_is_written():
+    row = np.array([[1.0, 7.0, 2.0], [5.0, 1.0, 0.0]])
+    assert parity_dump.written_argmax(row).tolist() == row.argmax(-1).tolist()
+
+
 def test_any_other_row_count_is_still_refused():
     with pytest.raises(SystemExit, match="7 of 1024"):
         parity_dump.prefill_rows(7, 1024)

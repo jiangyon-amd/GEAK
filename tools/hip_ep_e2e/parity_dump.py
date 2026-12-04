@@ -27,6 +27,15 @@ def _generator(model, n_tokens):
     return og.Generator(model, p)
 
 
+def written_argmax(a):
+    """Argmax over the vocab slots the model actually wrote. A model need not fill
+    every slot -- Qwen3.8-Flash-Next leaves its ngram placeholders unwritten, and
+    they read back as nan -- and np.argmax would then return the first nan's index.
+    Both sides return the same meaningless slot, so top-1 reads a perfect 1.0000
+    while nothing is actually compared."""
+    return np.where(np.isfinite(a), a, -np.inf).argmax(-1)
+
+
 def prefill_rows(n_rows, want):
     """Rows of the prefill logits to compare, as indices into what the model
     returned. An export that emits the whole sequence gives `want` rows and we
@@ -74,7 +83,7 @@ def main():
         gen.append_tokens(ids)
         lg = _logits(gen)
         pos = prefill_rows(lg.shape[0], T)
-        arrays.update({f"ids_{i}": ids, f"argmax_{i}": lg.argmax(-1).astype(np.int32),
+        arrays.update({f"ids_{i}": ids, f"argmax_{i}": written_argmax(lg).astype(np.int32),
                        f"pos_{i}": pos, f"logits_{i}": lg[pos].astype(np.float32)})
         del gen, lg
 
@@ -85,7 +94,7 @@ def main():
             gen.append_tokens(np.asarray([tkn], dtype=np.int32))
             steps.append(_logits(gen)[-1])
         dl = np.stack(steps)
-        arrays.update({f"dargmax_{i}": dl.argmax(-1).astype(np.int32),
+        arrays.update({f"dargmax_{i}": written_argmax(dl).astype(np.int32),
                        f"dlogits_{i}": dl.astype(np.float32)})
         del gen
         print(f"[parity_dump] text {i}: {T} tokens, vocab {dl.shape[-1]}", flush=True)
